@@ -183,6 +183,28 @@ class CloudRoutineEngine:
                 "last_executed_date": None,
                 "description": "Triggers GitHub Actions daily_long_7pm.yml at 04:00 PM IST (3h buffer) for exact 07:00 PM IST Scheduled Public release."
             },
+            {
+                "id": "yt_short_watchdog",
+                "name": "07:15 AM IST Tea Kadai Short Pre-Publish Watchdog",
+                "target_time": "07:15",
+                "enabled": True,
+                "persona": "YOUTUBE_FACTORY",
+                "schedule_type": "daily",
+                "catchup_grace_minutes": 40,
+                "last_executed_date": None,
+                "description": "Verifies today's 8:00 AM Short ran on GitHub Actions; auto-recovers & alerts Telegram if missing or failed."
+            },
+            {
+                "id": "yt_long_watchdog",
+                "name": "06:15 PM IST Tea Kadai Full Episode Pre-Publish Watchdog",
+                "target_time": "18:15",
+                "enabled": True,
+                "persona": "YOUTUBE_FACTORY",
+                "schedule_type": "daily",
+                "catchup_grace_minutes": 40,
+                "last_executed_date": None,
+                "description": "Verifies today's 7:00 PM Long Episode ran on GitHub Actions; auto-recovers & alerts Telegram if missing or failed."
+            },
         ]:
             cur = by_id.get(req_r["id"])
             if cur is None:
@@ -316,18 +338,36 @@ class CloudRoutineEngine:
         return {"speech": speech_text, "audio": audio_res}
 
     def run_yt_daily_short(self) -> dict:
-        """07:15 AM IST -> Precision trigger for GitHub Daily Short Auto-Factory (08:00 AM IST Scheduled Public)."""
-        from tools.yt_cloud_factory_bridge import trigger_cloud_workflow
-        msg = trigger_cloud_workflow("SHORT", publish_now=False)
-        logger.info(f"[YT_SHORT_TRIGGER] {msg}")
-        return {"status": "TRIGGERED", "detail": msg}
+        """05:45 AM IST -> Precision trigger for GitHub Daily Short Auto-Factory (08:00 AM IST Scheduled Public)."""
+        from tools.yt_cloud_factory_bridge import trigger_cloud_workflow_checked, send_factory_telegram_alert
+        ok, msg = trigger_cloud_workflow_checked("SHORT", publish_now=False)
+        logger.info(f"[YT_SHORT_TRIGGER ok={ok}] {msg}")
+        if not ok:
+            send_factory_telegram_alert(f"URGENT: 05:45 AM Short Trigger FAILED!\n{msg}\nFallback: /runshort")
+        return {"status": "TRIGGERED" if ok else "FAILED", "ok": ok, "detail": msg}
 
     def run_yt_daily_long(self) -> dict:
-        """06:00 PM IST -> Precision trigger for GitHub Daily Long Episode Auto-Factory (07:00 PM IST Scheduled Public)."""
-        from tools.yt_cloud_factory_bridge import trigger_cloud_workflow
-        msg = trigger_cloud_workflow("LONG", publish_now=False)
-        logger.info(f"[YT_LONG_TRIGGER] {msg}")
-        return {"status": "TRIGGERED", "detail": msg}
+        """04:00 PM IST -> Precision trigger for GitHub Daily Long Episode Auto-Factory (07:00 PM IST Scheduled Public)."""
+        from tools.yt_cloud_factory_bridge import trigger_cloud_workflow_checked, send_factory_telegram_alert
+        ok, msg = trigger_cloud_workflow_checked("LONG", publish_now=False)
+        logger.info(f"[YT_LONG_TRIGGER ok={ok}] {msg}")
+        if not ok:
+            send_factory_telegram_alert(f"URGENT: 04:00 PM Long Trigger FAILED!\n{msg}\nFallback: /runvideo")
+        return {"status": "TRIGGERED" if ok else "FAILED", "ok": ok, "detail": msg}
+
+    def run_yt_short_watchdog(self) -> dict:
+        """07:15 AM IST -> Verifies today's Short is running/done on GitHub Actions; auto-recovers + alerts Telegram if not."""
+        from tools.yt_cloud_factory_bridge import check_today_factory_watchdog
+        res = check_today_factory_watchdog("SHORT")
+        logger.info(f"[YT_SHORT_WATCHDOG] {res}")
+        return res
+
+    def run_yt_long_watchdog(self) -> dict:
+        """06:15 PM IST -> Verifies today's Long Episode is running/done on GitHub Actions; auto-recovers + alerts Telegram if not."""
+        from tools.yt_cloud_factory_bridge import check_today_factory_watchdog
+        res = check_today_factory_watchdog("LONG")
+        logger.info(f"[YT_LONG_WATCHDOG] {res}")
+        return res
 
     def execute_routine(self, routine_id: str, dispatch_audio: bool = True, force_run: bool = False) -> dict:
         """Executes any routine by its ID with strict deduplication and cooldown gates."""
@@ -380,8 +420,17 @@ class CloudRoutineEngine:
             res = self.run_yt_daily_short()
         elif routine_id == "yt_daily_long":
             res = self.run_yt_daily_long()
+        elif routine_id == "yt_short_watchdog":
+            res = self.run_yt_short_watchdog()
+        elif routine_id == "yt_long_watchdog":
+            res = self.run_yt_long_watchdog()
         else:
             return {"success": False, "error": f"Unknown routine '{routine_id}'"}
+
+        # Never silently mark a failed YouTube Factory trigger as DONE!
+        if isinstance(res, dict) and res.get("ok") is False and routine_id in ("yt_daily_short", "yt_daily_long"):
+            logger.error(f"[ROUTINE FAILED] {routine_id} failed cleanly without marking DONE: {res}")
+            return {"success": False, "routine_id": routine_id, "result": res}
 
         # Record last executed in blueprint
         bp = self.load_blueprint()
@@ -439,6 +488,13 @@ class CloudRoutineEngine:
                     logger.info(f"⏰ [TRIGGER] Firing {rid} [{exec_type}] - Target: {target_str}, Now IST: {now_ist.strftime('%H:%M')}")
 
                     res = self.execute_routine(rid, dispatch_audio=dispatch_audio, force_run=False)
+                    if res.get("success") is False and rid in ("yt_daily_short", "yt_daily_long"):
+                        routine["last_executed_date"] = today_str
+                        routine["last_execution_type"] = "TRIGGER_FAILED_ALERTED"
+                        routine["last_executed_at"] = now_ist.isoformat()
+                        blueprint_modified = True
+                        results.append({"id": rid, "status": "FAILED", "type": exec_type, "result": res})
+                        continue
                     routine["last_executed_date"] = today_str
                     routine["last_executed_at"] = now_ist.isoformat()
                     routine["last_execution_type"] = exec_type

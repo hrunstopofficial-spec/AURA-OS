@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import os
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -121,10 +122,48 @@ def get_queue_summary() -> str:
     return "\n".join(lines)
 
 
-def trigger_cloud_workflow(video_type: str, publish_now: bool = True, topic: str = "", style: str = "", force: bool = False) -> str:
-    gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
+def _get_github_token() -> str:
+    for k in ("GITHUB_TOKEN", "GH_TOKEN", "YT_FACTORY_GITHUB_TOKEN"):
+        v = os.getenv(k, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def send_factory_telegram_alert(text: str) -> bool:
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "6233907249").strip()
+    if not bot_token or not chat_id:
+        return False
+    try:
+        payload = json.dumps({"chat_id": chat_id, "text": text[:3900], "disable_web_page_preview": False}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            r.read()
+        return True
+    except Exception:
+        return False
+
+
+def trigger_cloud_workflow_checked(
+    video_type: str,
+    publish_now: bool = True,
+    topic: str = "",
+    style: str = "",
+    force: bool = False,
+) -> tuple[bool, str]:
+    gh_tok = _get_github_token()
     if not gh_tok:
-        return "GITHUB_TOKEN env missing on this server — trigger from GitHub Actions directly."
+        return (
+            False,
+            f"GITHUB_TOKEN env missing on Render — could NOT trigger {video_type} workflow! "
+            f"Add GITHUB_TOKEN in Render Dashboard -> Environment or run manually: https://github.com/{GH_OWNER}/{GH_REPO}/actions",
+        )
     wf_file = "daily_short_8am.yml" if video_type.upper() == "SHORT" else "daily_long_7pm.yml"
     inputs = {"publish_now": bool(publish_now)}
     if topic:
@@ -136,17 +175,110 @@ def trigger_cloud_workflow(video_type: str, publish_now: bool = True, topic: str
         f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}/actions/workflows/{wf_file}/dispatches",
         data=payload,
         headers={
-            "Authorization": f"token {gh_tok}",
+            "Authorization": f"Bearer {gh_tok}",
             "Accept": "application/vnd.github+json",
-            "User-Agent": "AURA-OS-Telegram/1.0",
+            "User-Agent": "AURA-OS-Telegram/2.0",
             "Content-Type": "application/json",
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        st = r.status
-    return (
-        f"Cloud Factory Triggered ({video_type}, HTTP {st})!\n"
-        f"Actions URL: https://github.com/{GH_OWNER}/{GH_REPO}/actions\n"
-        "Render mudinjadhum live YouTube link inga automatic-ah varum Boss!"
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            st = r.status
+        if 200 <= st < 300:
+            return (
+                True,
+                f"Cloud Factory Triggered ({video_type}, HTTP {st})!\n"
+                f"Actions URL: https://github.com/{GH_OWNER}/{GH_REPO}/actions\n"
+                "Render mudinjadhum live YouTube link inga automatic-ah varum Boss!",
+            )
+        return False, f"Unexpected GitHub HTTP {st} while triggering {video_type}!"
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")[:200]
+        except Exception:
+            pass
+        return False, f"GitHub dispatch FAILED ({video_type}, HTTP {e.code}): {body}"
+    except Exception as e:
+        return False, f"GitHub dispatch ERROR ({video_type}): {e}"
+
+
+def trigger_cloud_workflow(video_type: str, publish_now: bool = True, topic: str = "", style: str = "", force: bool = False) -> str:
+    _, msg = trigger_cloud_workflow_checked(
+        video_type=video_type,
+        publish_now=publish_now,
+        topic=topic,
+        style=style,
+        force=force,
     )
+    return msg
+
+
+def check_today_factory_watchdog(video_type: str) -> dict:
+    """
+    Pre-publish watchdog: checks GitHub Actions for today's IST run.
+    If missing or failed, attempts auto-recovery trigger and sends urgent Telegram alert!
+    """
+    from datetime import datetime, timezone, timedelta
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    today_ist = datetime.now(ist).strftime("%Y-%m-%d")
+    wf_file = "daily_short_8am.yml" if video_type.upper() == "SHORT" else "daily_long_7pm.yml"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "AURA-OS-Watchdog/2.0"}
+    gh_tok = _get_github_token()
+    if gh_tok:
+        headers["Authorization"] = f"Bearer {gh_tok}"
+
+    today_runs = []
+    check_err = None
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}/actions/workflows/{wf_file}/runs?per_page=5",
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            runs = json.loads(r.read().decode("utf-8")).get("workflow_runs", [])
+        for run in runs:
+            c_at = run.get("created_at", "")
+            if c_at:
+                dt_utc = datetime.fromisoformat(c_at.replace("Z", "+00:00"))
+                if dt_utc.astimezone(ist).strftime("%Y-%m-%d") == today_ist:
+                    today_runs.append(run)
+    except Exception as e:
+        check_err = str(e)
+
+    # Check if any run today succeeded or is currently in_progress/queued
+    healthy = [
+        r for r in today_runs
+        if r.get("status") in ("queued", "in_progress") or r.get("conclusion") == "success"
+    ]
+    if healthy:
+        top = healthy[0]
+        return {
+            "ok": True,
+            "status": "HEALTHY",
+            "run_id": top.get("id"),
+            "run_status": top.get("status"),
+            "conclusion": top.get("conclusion"),
+        }
+
+    # Missing or failed today -> try automatic recovery trigger + alert Mukil on Telegram!
+    rec_ok, rec_msg = trigger_cloud_workflow_checked(video_type, publish_now=False)
+    reason = f"API check error: {check_err}" if check_err else (
+        f"Today's run failed ({today_runs[0].get('conclusion')})" if today_runs else "NO GitHub Actions run started today!"
+    )
+    alert_txt = (
+        f"WATCHDOG ALERT ({video_type} | {today_ist})!\n"
+        f"Issue: {reason}\n"
+        f"Auto-Recovery: {'TRIGGERED OK' if rec_ok else 'FAILED'}\n"
+        f"Detail: {rec_msg}\n"
+        f"Manual shortcut: /{'runshort' if video_type.upper() == 'SHORT' else 'runvideo'}"
+    )
+    send_factory_telegram_alert(alert_txt)
+    return {
+        "ok": rec_ok,
+        "status": "RECOVERED" if rec_ok else "ALERTED_FAILED",
+        "reason": reason,
+        "detail": rec_msg,
+    }
